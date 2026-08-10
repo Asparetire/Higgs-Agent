@@ -1,0 +1,232 @@
+from __future__ import annotations
+from typing import Any, cast
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from agent.looping.ports import SessionServices
+from agent.turns.orchestrator import TurnOrchestrator, TurnOrchestratorDeps
+from agent.turns.outbound import PROACTIVE_OUTBOUND_SOURCE, PROACTIVE_SOURCE_KEY, OutboundDispatch
+from agent.turns.result import TurnOutbound, TurnResult, TurnTrace
+
+
+class _DummySession:
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.messages: list[dict[str, object]] = []
+        self.metadata: dict[str, object] = {}
+        self.last_consolidated = 0
+
+    def add_message(self, role: str, content: str, media=None, **kwargs) -> None:
+        msg: dict[str, object] = {
+            "role": role,
+            "content": content,
+        }
+        if media:
+            msg["media"] = list(media)
+        msg.update(kwargs)
+        self.messages.append(msg)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_skip_runs_side_effects_without_dispatch():
+    order: list[str] = []
+
+    class _Effect:
+        async def run(self) -> None:
+            order.append("side_effect")
+
+    class _Outbound:
+        async def dispatch(self, outbound: OutboundDispatch) -> bool:
+            order.append("dispatch")
+            return True
+
+    orchestrator = TurnOrchestrator(
+        TurnOrchestratorDeps(
+            session=SessionServices(
+                session_manager=cast(Any, SimpleNamespace(get_or_create=lambda _key: _DummySession("telegram:123"))),
+                presence=None,
+            ),
+            outbound=_Outbound(),
+        )
+    )
+
+    sent = await orchestrator.handle_proactive_turn(
+        result=TurnResult(
+            decision="skip",
+            outbound=None,
+            trace=TurnTrace(source="proactive", extra={"skip_reason": "quiet_hours"}),
+            side_effects=[_Effect()],
+        ),
+        session_key="telegram:123",
+        channel="telegram",
+        chat_id="123",
+    )
+
+    assert sent is False
+    assert order == ["side_effect"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_proactive_reply_persists_dispatches_and_runs_success_effects():
+    order: list[str] = []
+    session = _DummySession("telegram:123")
+
+    class _Effect:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        async def run(self) -> None:
+            order.append(self._name)
+
+    class _Outbound:
+        async def dispatch(self, outbound: OutboundDispatch) -> bool:
+            order.append("dispatch")
+            assert outbound.content == "hello"
+            assert outbound.metadata == {PROACTIVE_SOURCE_KEY: PROACTIVE_OUTBOUND_SOURCE}
+            return True
+
+    presence = SimpleNamespace(record_proactive_sent=lambda _key: order.append("presence"))
+    session_manager = SimpleNamespace(
+        get_or_create=lambda _key: session,
+        append_messages=AsyncMock(side_effect=lambda *_args, **_kwargs: order.append("persist")),
+    )
+    orchestrator = TurnOrchestrator(
+        TurnOrchestratorDeps(
+            session=SessionServices(session_manager=cast(Any, session_manager), presence=cast(Any, presence)),
+            outbound=_Outbound(),
+        )
+    )
+
+    sent = await orchestrator.handle_proactive_turn(
+        result=TurnResult(
+            decision="reply",
+            outbound=TurnOutbound(session_key="telegram:123", content="hello"),
+            evidence=["feed:1"],
+            trace=TurnTrace(
+                source="proactive",
+                extra={
+                    "tools_used": ["web_search"],
+                    "tool_chain": [{"text": "", "calls": []}],
+                    "steps_taken": 2,
+                    "source_refs": [
+                        {
+                            "id": "feed:1",
+                            "source_name": "arXiv",
+                            "title": "Paper",
+                            "url": "https://arxiv.org/abs/2601.00001",
+                        }
+                    ],
+                },
+            ),
+            side_effects=[_Effect("side_effect")],
+            success_side_effects=[_Effect("success_effect")],
+            failure_side_effects=[_Effect("failure_effect")],
+        ),
+        session_key="telegram:123",
+        channel="telegram",
+        chat_id="123",
+    )
+
+    assert sent is True
+    assert session.messages[0]["proactive"] is True
+    assert session.messages[0]["content"] == "hello"
+    assert session.messages[0]["source_refs"] == [
+        {
+            "id": "feed:1",
+            "source_name": "arXiv",
+            "title": "Paper",
+            "url": "https://arxiv.org/abs/2601.00001",
+        }
+    ]
+    assert order == ["side_effect", "dispatch", "persist", "presence", "success_effect"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_proactive_reply_does_not_persist_when_dispatch_fails():
+    order: list[str] = []
+    session = _DummySession("telegram:123")
+
+    class _Effect:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        async def run(self) -> None:
+            order.append(self._name)
+
+    class _Outbound:
+        async def dispatch(self, outbound: OutboundDispatch) -> bool:
+            order.append("dispatch")
+            return False
+
+    presence = SimpleNamespace(record_proactive_sent=lambda _key: order.append("presence"))
+    session_manager = SimpleNamespace(
+        get_or_create=lambda _key: session,
+        append_messages=AsyncMock(side_effect=lambda *_args, **_kwargs: order.append("persist")),
+    )
+    orchestrator = TurnOrchestrator(
+        TurnOrchestratorDeps(
+            session=SessionServices(session_manager=cast(Any, session_manager), presence=cast(Any, presence)),
+            outbound=_Outbound(),
+        )
+    )
+
+    sent = await orchestrator.handle_proactive_turn(
+        result=TurnResult(
+            decision="reply",
+            outbound=TurnOutbound(session_key="telegram:123", content="hello"),
+            side_effects=[_Effect("side_effect")],
+            success_side_effects=[_Effect("success_effect")],
+            failure_side_effects=[_Effect("failure_effect")],
+        ),
+        session_key="telegram:123",
+        channel="telegram",
+        chat_id="123",
+    )
+
+    assert sent is False
+    assert session.messages == []
+    session_manager.append_messages.assert_not_called()
+    assert order == ["side_effect", "dispatch", "failure_effect"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_proactive_reply_dispatches_media():
+    session = _DummySession("telegram:123")
+    dispatched: list[OutboundDispatch] = []
+
+    class _Outbound:
+        async def dispatch(self, outbound: OutboundDispatch) -> bool:
+            dispatched.append(outbound)
+            return True
+
+    session_manager = SimpleNamespace(
+        get_or_create=lambda _key: session,
+        append_messages=AsyncMock(return_value=None),
+    )
+    orchestrator = TurnOrchestrator(
+        TurnOrchestratorDeps(
+            session=SessionServices(session_manager=cast(Any, session_manager), presence=None),
+            outbound=_Outbound(),
+        )
+    )
+
+    sent = await orchestrator.handle_proactive_turn(
+        result=TurnResult(
+            decision="reply",
+            outbound=TurnOutbound(
+                session_key="telegram:123",
+                content="新表情来啦",
+                media=["/tmp/meme.png"],
+            ),
+        ),
+        session_key="telegram:123",
+        channel="telegram",
+        chat_id="123",
+    )
+
+    assert sent is True
+    assert dispatched[0].media == ["/tmp/meme.png"]
+    assert session.messages[0]["media"] == ["/tmp/meme.png"]
